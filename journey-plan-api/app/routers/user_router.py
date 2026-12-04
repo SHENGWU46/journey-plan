@@ -31,7 +31,13 @@ async def get_me(
     user = await repo.get_by_id(user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已失效")
-    return UserOut.model_validate(user)
+
+    # 统计字段是计算值，ORM 对象上没有，需单独聚合后注入。
+    # 不能只靠 UserOut.model_validate(user)——那样三个统计字段会一直取默认值 0。
+    from app.repository.plan_repo import PlanRepository
+
+    stats = await PlanRepository(session).stats_by_user(user_id)
+    return UserOut.model_validate(user).model_copy(update=stats)
 
 
 @router.patch("/profile", response_model=UserOut)

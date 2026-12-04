@@ -6,8 +6,38 @@ generated_days 由路由层按 day_plans 表实际行数回填）。
 """
 
 from datetime import date, datetime
+import json
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer, field_validator
+
+
+class TripOut(BaseModel):
+    """去程/返程车次（用户从弹窗里选中的那一条）。
+
+    字段与 12306 卡片对齐：车次号 / 出发到达站 / 时刻 / 历时 / 二等座票价 / 余票 / 车型。
+    """
+
+    train_no: str
+    from_station: str = ""
+    to_station: str = ""
+    depart_time: str = ""
+    arrive_time: str = ""
+    duration: str = ""
+    second_class_price: float | None = None
+    availability: str = ""
+    train_class: str = ""
+    # 各席别余票原文：{"second_class": "有", "first_class": "10", "business": "3", "no_seat": "有"}
+    seats: dict[str, str] = Field(default_factory=dict)
+
+
+class TrainQueryOut(BaseModel):
+    """车次查询响应：``{items: [...], from: "成都", to: "黄龙九寨", date: "2026-12-10"}``。"""
+
+    items: list[TripOut]
+    from_station: str
+    to_station: str
+    date: str
 
 
 class PlanOut(BaseModel):
@@ -25,14 +55,34 @@ class PlanOut(BaseModel):
     id: int
     user_id: int
     name: str
+    origin: str | None = None
     destination: str | None
     depart_date: date | None
     return_date: date | None
     people_count: int | None
     completed: bool
     total_budget: int
+    # 车次：库里存 JSON 文本，出参反序列化成对象
+    outbound_trip: TripOut | None = None
+    inbound_trip: TripOut | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("outbound_trip", "inbound_trip", mode="before")
+    @classmethod
+    def _parse_trip_json(cls, value: Any) -> Any:
+        """把 DB 里的 JSON 文本还原成对象；空串/坏数据一律当"未选择"。"""
+        if value is None or isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return None
+        return None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -88,18 +138,22 @@ class PlanIn(_PlanNameValidated):
 class PlanPatch(BaseModel):
     """PATCH /plans/{id} 请求体：支持多字段部分更新。
 
-    仅下列字段可改（其余字段由服务器派生或本期未开放）：name、destination、
+    仅下列字段可改（其余字段由服务器派生或本期未开放）：name、origin、destination、
     depart_date、return_date、people_count、completed、total_budget。
     未提供的字段保持原值；name 若提供需满足 1-20 字符校验。
     """
 
     name: str | None = None
+    origin: str | None = None
     destination: str | None = None
     depart_date: date | None = None
     return_date: date | None = None
     people_count: int | None = Field(default=None, ge=1, le=99)
     completed: bool | None = None
     total_budget: int | None = Field(default=None, ge=0)
+    # 车次：前端传对象，路由层序列化成 JSON 文本再落库
+    outbound_trip: dict[str, Any] | None = None
+    inbound_trip: dict[str, Any] | None = None
 
     @field_validator("name")
     @classmethod

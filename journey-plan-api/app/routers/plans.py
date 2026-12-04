@@ -37,8 +37,11 @@ from app.schemas import (
     PlanListOut,
     PlanOut,
     PlanPatch,
+    TrainQueryOut,
+    TripOut,
 )
-from app.services.daily_plan_service import generate_daily_plan
+from app.services.daily_plan_service import collect_saved_attraction_names, generate_daily_plan
+from agents.mcp.train import TrainQueryError, query_trains
 
 router = APIRouter(prefix="/plans", tags=["plans"])
 
@@ -110,6 +113,10 @@ async def update_plan(
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
     fields = payload.model_dump(exclude_unset=True)
+    # 车次是嵌套对象，库里存 JSON 文本（与 day_plans.candidate_cards 同样的处理）
+    for trip_key in ("outbound_trip", "inbound_trip"):
+        if trip_key in fields and fields[trip_key] is not None:
+            fields[trip_key] = json.dumps(fields[trip_key], ensure_ascii=False)
     plan = await repo.update(plan, fields)
     plan.generated_days = await DayPlanRepository(session).count_by_plan(plan_id)
     return plan
@@ -131,6 +138,55 @@ async def delete_plan(
     await DayPlanRepository(session).delete_by_plan(plan_id)
     await repo.delete(plan)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{plan_id}/trains", response_model=TrainQueryOut)
+async def list_trains(
+    plan_id: int = Path(..., ge=1),
+    leg: str = Query("outbound", pattern="^(outbound|inbound)$", description="outbound=去程，inbound=返程"),
+    session: AsyncSession = Depends(get_session),
+    user_id: int = Depends(auth_handler.auth_access_dependency),
+) -> TrainQueryOut:
+    """查询该计划的去程/返程可乘火车车次（12306 只读查询）。
+
+    - outbound：出发地 → 目的地，日期取 depart_date
+    - inbound ：目的地 → 出发地，日期取 return_date
+
+    站名由 ``agents.mcp.train`` 解析（用户填「九寨沟」会解析成「黄龙九寨」）。
+    12306 无官方开放接口，此处依赖社区 MCP，失败一律转成可展示的中文提示。
+    """
+    repo = PlanRepository(session)
+    plan = await repo.get_by_id(plan_id, owner_id=user_id)
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="计划不存在")
+
+    if leg == "outbound":
+        from_city, to_city, travel_date = plan.origin, plan.destination, plan.depart_date
+    else:
+        from_city, to_city, travel_date = plan.destination, plan.origin, plan.return_date
+
+    if not from_city or not to_city:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先在计划信息里填写出发地和目的地",
+        )
+    if travel_date is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先在计划信息里选择往返日期",
+        )
+
+    try:
+        rows = await query_trains(from_city, to_city, travel_date.isoformat())
+    except TrainQueryError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+
+    return TrainQueryOut(
+        items=[TripOut(**row) for row in rows],
+        from_station=from_city,
+        to_station=to_city,
+        date=travel_date.isoformat(),
+    )
 
 
 @router.post("/{plan_id}/days", response_model=DailyPlanGenOut)
@@ -173,7 +229,15 @@ async def generate_day_plan(
         "total_budget": plan.total_budget,
         "day_index": day_index,
     }
-    result = await generate_daily_plan(ctx, payload)
+
+    # 关键：把「其他天已安排的景点」作为排除项传给 agent。
+    # 之前只依赖请求体的 existing_attractions，而批量生成（plan-new）只传 date，
+    # 导致第 2 天起会把第 1 天已排入日程的景点再推荐一遍。
+    # 正在生成的这一天不算历史（重新生成时应由前端 existing_attractions 决定排除哪些）。
+    saved_days = await DayPlanRepository(session).list_days(plan_id)
+    history_attractions = collect_saved_attraction_names(saved_days, exclude_day=day_index)
+
+    result = await generate_daily_plan(ctx, payload, exclude=history_attractions)
     return DailyPlanGenOut(**result)
 
 

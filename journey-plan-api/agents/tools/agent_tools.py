@@ -3,6 +3,8 @@ import requests
 from langchain_core.tools import tool
 
 from agents.rag.rag_service import RagSummarizeService
+from agents.tools.attraction_tools import search_attraction_impl
+from agents.tools.itinerary_tools import get_my_itinerary_impl
 from agents.utils.logger_handler import logger
 
 # 高德地图 API Key —— 从环境变量读取，部署时无需改代码
@@ -146,3 +148,30 @@ def get_weather(city: str, date: str = "") -> str:
     except Exception as e:
         logger.error(f"[天气工具] 天气获取失败：{str(e)}")
         return f"天气查询失败：{str(e)}"
+
+
+@tool(description=(
+    "查询某个具体景点/地点的客观事实信息：所在城市、详细地址、经纬度坐标、开放时间、门票价格、"
+    "景区等级（如AAAAA）、评分、类型。数据来自高德地图 MCP。适用问题：某景点在哪、开放时间/几点关门、"
+    "门票多少、评分与等级、地址坐标、周边有什么。不适用（应改用 rag_summarize）：游玩攻略、行程安排、"
+    "预算估算、最佳季节、推荐玩法等经验类内容。keyword 传景点名（如'九寨沟'）；city 强烈建议填写"
+    "所在城市或区县（如'成都''松潘'），实测高德未收到城市时对不少景点直接返回空结果；"
+    "若返回'未返回结果（未指定城市）'请补上 city 再调一次。境外景点通常查不到，如实说明即可，不要编造。"
+))
+async def search_attraction(keyword: str, city: str = "") -> str:
+    """景点事实查询（实现在 agents/tools/attraction_tools.py）。"""
+    return await search_attraction_impl(keyword, city)
+
+
+@tool(description=(
+    "查询【当前登录用户自己】的旅行行程：计划名、目的地、日期、同行人数、总预算、状态，"
+    "以及每一天已安排的景点（按游玩顺序）。只能查到本人行程。适用场景：用户提到"
+    "「我的行程/我订的/我这个计划/第X天/这趟旅行」并想要针对自身行程的具体建议时，"
+    "例如「我第三天是不是太赶」「这个预算够不够」「第2天还能加景点吗」。"
+    "与自身行程无关的通用问题不要调用。plan_name 可选，传计划名或目的地关键字（如「川西」「三亚」）；"
+    "不传则返回全部行程概览，只有一份时会直接给出逐日安排。返回值不含景点描述，"
+    "需要景点介绍请另用 rag_summarize。"
+))
+async def get_my_itinerary(plan_name: str = "") -> str:
+    """查询本人行程（实现在 agents/tools/itinerary_tools.py）。"""
+    return await get_my_itinerary_impl(plan_name)

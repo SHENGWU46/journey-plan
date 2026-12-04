@@ -27,6 +27,37 @@ class PlanRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def stats_by_user(self, owner_id: int) -> dict[str, int]:
+        """统计某用户的计划数与旅行天数（供个人页展示）。
+
+        - plan_count：该用户全部计划数（含草稿）
+        - completed_count：completed=true 的计划数
+        - travel_days：每份计划 (return_date - depart_date + 1) 之和，只统计往返日期齐全的计划
+
+        用 SQL 聚合而非把计划拉到内存算，避免用户计划多时占内存。
+        分两条查询：总数/完成数不受日期是否填写影响，天数只对日期齐全的计划求和。
+        """
+        day_span = func.datediff(Plan.return_date, Plan.depart_date) + 1
+        base = select(
+            func.count().label("plan_count"),
+            func.sum(func.coalesce(Plan.completed, 0)).label("completed_count"),
+        ).where(Plan.user_id == owner_id)
+        row = (await self.session.execute(base)).one()
+        days_stmt = select(
+            func.coalesce(func.sum(day_span), 0)
+        ).where(
+            Plan.user_id == owner_id,
+            Plan.depart_date.is_not(None),
+            Plan.return_date.is_not(None),
+            Plan.return_date >= Plan.depart_date,
+        )
+        days = (await self.session.execute(days_stmt)).scalar() or 0
+        return {
+            "plan_count": int(row.plan_count or 0),
+            "completed_count": int(row.completed_count or 0),
+            "travel_days": int(days),
+        }
+
     async def list_plans(
         self, owner_id: int, keyword: str | None, page: int, page_size: int
     ) -> tuple[Sequence[Plan], int]:

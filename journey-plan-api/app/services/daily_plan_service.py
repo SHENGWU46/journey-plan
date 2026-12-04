@@ -81,8 +81,108 @@ def _to_int(value, default: int = 0) -> int:
         return default
 
 
-def _normalize(raw: dict, day) -> dict:
-    """把 agent 原始输出规整为契约结构，并收敛类型与长度（防止脏数据打爆字段）。"""
+# 景点名的"同一性"归一：去掉常见的景区后缀再比对。
+# 实测 agent 会把「都江堰景区」「都江堰水利工程景区」混着输出，用户日程里存的是其中一种写法，
+# 只按原名精确比对会漏掉同一景点的另一种叫法。
+_SCENIC_SUFFIXES = (
+    "国家级风景名胜区",
+    "风景名胜区",
+    "风景区",
+    "森林公园",
+    "国家公园",
+    "景区",
+    "古镇",
+    "古城",
+    "公园",
+)
+
+
+def _name_key(name: str) -> str:
+    """把景点名归一为用于去重/排除的键（去首尾空格 + 去掉一个景区后缀）。"""
+    text = (name or "").strip()
+    for suffix in _SCENIC_SUFFIXES:
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[: -len(suffix)].strip()
+    return text
+
+
+def collect_saved_attraction_names(days, exclude_day: int | None = None) -> list[str]:
+    """从已保存的每日计划里收集景点名，用于生成新一天时排除。
+
+    days: DayPlan 对象序列（含 .day_index 与 .attractions JSON 文本）。
+    exclude_day: 要**跳过**的天序号——正在重新生成的那一天不算历史，
+    它自身的排除由前端 existing_attractions（已展示的候选卡片）负责。
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for day in days or []:
+        if exclude_day is not None and getattr(day, "day_index", None) == exclude_day:
+            continue
+        raw = getattr(day, "attractions", None)
+        if not raw:
+            continue
+        try:
+            items = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+            elif isinstance(item, str):
+                name = item.strip()
+            else:
+                name = ""
+            if not name:
+                continue
+            key = _name_key(name)
+            if key and key not in seen:
+                seen.add(key)
+                names.append(name)
+    return names
+
+
+def merge_exclude(*groups: list[str] | None) -> list[str]:
+    """合并多组待排除景点名，按归一键去重（保留首次出现的写法与顺序）。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for name in group or []:
+            text = str(name or "").strip()
+            key = _name_key(text)
+            if text and key and key not in seen:
+                seen.add(key)
+                merged.append(text)
+    return merged
+
+
+def expand_for_filter(names: list[str] | None) -> list[str]:
+    """把排除名扩展成"原名 + 归一写法"，供检索层做精确匹配。
+
+    实测 Chroma 的元数据过滤是**精确匹配**：知识库里 attraction='九寨沟'，
+    而日程里存成「九寨沟风景区」时，直接拿它去过滤会一条都排不掉（静默失效）。
+    因此两种写法都塞进去；多出来的写法最多不匹配，不会有副作用。
+    """
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for name in names or []:
+        for cand in (str(name or "").strip(), _name_key(str(name or ""))):
+            if cand and cand not in seen:
+                seen.add(cand)
+                expanded.append(cand)
+    return expanded
+
+
+def _normalize(raw: dict, day, exclude: list[str] | None = None) -> dict:
+    """把 agent 原始输出规整为契约结构，并收敛类型与长度（防止脏数据打爆字段）。
+
+    exclude: 必须排除的景点名（已安排在其他天的）。检索层已按元数据过滤过，
+    这里再做一次硬校验——模型凭自身常识仍可能在结果里复述被排除的景点。
+    同时按归一名称做同日去重，避免一天里出现两张同一景点的卡片。
+    """
+    excluded_keys = {_name_key(n) for n in (exclude or []) if n}
+    seen_keys: set[str] = set()
     attractions = []
     for item in (raw.get("attractions") or [])[:8]:
         if not isinstance(item, dict):
@@ -90,6 +190,14 @@ def _normalize(raw: dict, day) -> dict:
         name = str(item.get("name") or "").strip()
         if not name:
             continue
+        key = _name_key(name)
+        if key in excluded_keys:
+            logger.info("[daily-plan] 剔除已安排在其他天的景点：%s", name)
+            continue
+        if key in seen_keys:
+            logger.info("[daily-plan] 剔除同日重复景点：%s", name)
+            continue
+        seen_keys.add(key)
         attractions.append(
             {
                 "name": name[:50],
@@ -196,13 +304,13 @@ def _fetch_weather(city: str, date: str = "") -> str:
         return "暂不满足查询条件，请手动填写"
 
 
-async def _call_agent(ctx: dict, req: DailyPlanGenReq, existing_attractions: list[str] | None = None) -> dict | str | None:
+async def _call_agent(ctx: dict, req: DailyPlanGenReq, exclude: list[str] | None = None) -> dict | str | None:
     """【agent 接入点】调用 RecommendAgent 生成单日计划。
 
     返回 str（流式输出的 JSON 文本，由上层 _extract_json 解析）；
     加载/调用失败或返回空时返回 None，由 generate_daily_plan 降级为空结构。
 
-    existing_attractions：本次要排除的已展示景点名（「换一批」语义）。
+    exclude：本次要排除的景点名（其他天已安排的 + 前端传来的已展示卡片）。
     """
     try:
         agent = _get_agent()
@@ -210,29 +318,36 @@ async def _call_agent(ctx: dict, req: DailyPlanGenReq, existing_attractions: lis
         logger.warning("[daily-plan] 加载 RecommendAgent 失败，返回空结果：%s", e)
         return None
 
-    messages = _build_messages(ctx, req, existing_attractions)
+    messages = _build_messages(ctx, req, exclude)
     try:
         loop = asyncio.get_running_loop()
-        text = await loop.run_in_executor(None, _run_agent, agent, messages, existing_attractions)
+        # 提示词里用可读的原名；检索过滤用"原名 + 归一写法"，否则带后缀的写法会静默失效
+        text = await loop.run_in_executor(
+            None, _run_agent, agent, messages, expand_for_filter(exclude)
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning("[daily-plan] RecommendAgent 调用失败，返回空结果：%s", e)
         return None
     return text or None
 
 
-async def generate_daily_plan(ctx: dict, req: DailyPlanGenReq) -> dict:
+async def generate_daily_plan(ctx: dict, req: DailyPlanGenReq, exclude: list[str] | None = None) -> dict:
     """生成单日计划：调用 agent，拿不到有效结果时返回空结构（不兜底）。
+
+    exclude：路由层从已保存日程里收集到的、其他天已安排的景点名。
+    与请求体的 existing_attractions（前端「换一批」传来的已展示卡片）合并后使用。
 
     Returns:
         符合 DailyPlanGenOut 结构的 dict：{date, weather, attractions[]}
         agent 未返回 / 无有效景点 / 调用异常时，attractions=[]、weather=""。
     """
+    merged_exclude = merge_exclude(getattr(req, "existing_attractions", None), exclude)
     try:
-        result = await _call_agent(ctx, req, getattr(req, "existing_attractions", None))
+        result = await _call_agent(ctx, req, merged_exclude)
         if isinstance(result, str):
             result = _extract_json(result)
         if isinstance(result, dict):
-            plan = _normalize(result, req.date)
+            plan = _normalize(result, req.date, merged_exclude)
             city = (ctx.get("destination") or "").strip()
             if city:
                 try:

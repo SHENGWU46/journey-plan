@@ -14,7 +14,7 @@
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
@@ -36,12 +36,18 @@ class Plan(Base):
         ForeignKey("users.id"), nullable=False, index=True
     )
     name: Mapped[str] = mapped_column(String(50), nullable=False)
+    # 出发地：查城际车次需要"从哪到哪"。可空——历史计划没有该值，
+    # 前端只在「查车次」时要求填写，不影响创建草稿。
+    origin: Mapped[str | None] = mapped_column(String(100), nullable=True)
     destination: Mapped[str | None] = mapped_column(String(100), nullable=True)
     depart_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     return_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     people_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
     total_budget: Mapped[int] = mapped_column(Integer, default=0)
+    # 去程/返程车次：JSON 文本（单条车次对象），总览页选中后落库；为空表示未选择。
+    outbound_trip: Mapped[str | None] = mapped_column(Text, nullable=True)
+    inbound_trip: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 

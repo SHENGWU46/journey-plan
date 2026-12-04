@@ -33,7 +33,7 @@ const IS_DEV =
   process.env.NODE_ENV === 'development'
 
 export const BASE_URL = IS_DEV
-  ? 'https://api.journey-plan.cn' // 开发：云端后端（方案 B，便于手机真机调试，不依赖本机 8000）
+  ? 'http://127.0.0.1:8000' // 本地联调：指向本机后端（临时改动，测完改回云端域名）
   : 'https://api.journey-plan.cn' // 正式：线上（App 打包走这里）
 
 /** 登录页路径（token 失效时跳转目标） */

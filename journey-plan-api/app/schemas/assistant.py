@@ -12,5 +12,9 @@ class ChatMessage(BaseModel):
 class AssistantAskReq(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000, description="用户本轮提问")
     history: List[ChatMessage] = Field(
-        default_factory=list, description="历史对话（不含本轮），用于上下文"
+        default_factory=list,
+        description=(
+            "【已废弃】历史对话。会话上下文改由 LangGraph checkpointer 按 thread_id "
+            "在服务端维护，本字段仅保留以兼容未更新的客户端，服务端不再读取。"
+        ),
     )

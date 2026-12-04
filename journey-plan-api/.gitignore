@@ -13,6 +13,10 @@ journey_plan.db
 agents/chroma_db/
 agents/logs/
 agents/md5.text
+# 会话 checkpoint（LangGraph AsyncSqliteSaver）：*.db 已在上面忽略，这里补 WAL 边车文件
+*.db-shm
+*.db-wal
+data/
 *.log
 *.err
 _asgidbg.py

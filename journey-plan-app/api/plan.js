@@ -118,3 +118,20 @@ export function getDailyPlans(id) {
 export function saveDailyPlan(id, dayIndex, payload) {
   return apiPut('/plans/' + id + '/days/' + dayIndex, payload)
 }
+
+/**
+ * 查询该计划的去程/返程可乘火车车次（后端调 12306 MCP，只读）。
+ * 后端：GET /plans/{id}/trains?leg=outbound|inbound
+ *
+ * 日期与起终点由服务端从计划本体读取，前端只传"哪一程"，避免客户端篡改。
+ * 返回：{ items: [{ train_no, from_station, to_station, depart_time, arrive_time,
+ *        duration, second_class_price, availability, train_class }],
+ *        from_station, to_station, date }
+ *
+ * @param {number|string} id 计划 id
+ * @param {'outbound'|'inbound'} leg
+ * @returns {Promise<Object>}
+ */
+export function getPlanTrains(id, leg) {
+  return apiGet('/plans/' + id + '/trains', { leg })
+}

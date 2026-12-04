@@ -36,6 +36,22 @@
         <text v-else class="hint">1-20 个字符，必填</text>
       </view>
 
+      <!-- 出发地：查城际车次的起点，选填 -->
+      <view class="field">
+        <text class="field-label">出发地</text>
+        <view class="field-box">
+          <AppIcon name="pin" color="#A16207" :size="32" />
+          <input
+            class="field-input"
+            v-model="form.origin"
+            maxlength="40"
+            placeholder="从哪里出发？例如：成都"
+            placeholder-style="color:#78716C"
+          />
+        </view>
+        <text class="hint">用于查询出发车次，可稍后填写</text>
+      </view>
+
       <!-- 目的地 -->
       <view class="field">
         <text class="field-label">目的地</text>
@@ -141,6 +157,40 @@
         </view>
       </view>
 
+      <!-- 往返交通：去程 / 返程各一张整行卡片，点击开弹窗选车次 -->
+      <view class="trip-list">
+        <view
+          v-for="leg in ['outbound', 'inbound']"
+          :key="leg"
+          class="trip-card"
+          :class="{ 'trip-card--picked': tripOf(leg) }"
+          @click="openTripPicker(leg)"
+        >
+          <view class="trip-head">
+            <text class="trip-label">{{ leg === 'outbound' ? '去程' : '返程' }}</text>
+            <text class="trip-date">{{ leg === 'outbound' ? dateShort(form.depart_date) : dateShort(form.return_date) }}</text>
+            <text v-if="tripOf(leg)" class="trip-change">更换 ›</text>
+          </view>
+
+          <!-- 已选：直接用车次票面（与弹窗列表同一套布局） -->
+          <TripTicket v-if="tripOf(leg)" :trip="tripOf(leg)" />
+
+          <!-- 未选：起终点 + 选择入口 -->
+          <view v-else class="trip-empty">
+            <view class="trip-empty-main">
+              <text class="trip-route">
+                {{ leg === 'outbound' ? (form.origin || '出发地') : (form.destination || '目的地') }}
+                → {{ leg === 'outbound' ? (form.destination || '目的地') : (form.origin || '出发地') }}
+              </text>
+              <text class="trip-hint">点击选择车次 ›</text>
+            </view>
+            <view class="trip-icon">
+              <AppIcon name="train" color="#A16207" :size="52" />
+            </view>
+          </view>
+        </view>
+      </view>
+
       <!-- 一键为全部天数生成推荐 -->
       <view class="ghost-btn" :class="{ 'ghost-btn--busy': generating }" @click="generateAll">
         <AppIcon name="sparkle" color="#1C1917" size="16px" />
@@ -173,6 +223,34 @@
       </view>
     </view>
     </scroll-view>
+
+    <!-- 车次选择弹窗（半屏） -->
+    <view v-if="picker.visible" class="picker-mask" @click="closePicker">
+      <view class="picker-sheet" @click.stop>
+        <view class="picker-head">
+          <view class="picker-head-left">
+            <text class="picker-title">{{ picker.from }} → {{ picker.to }}</text>
+            <text class="picker-sub">{{ picker.date }}{{ picker.items.length ? ' · ' + picker.items.length + ' 趟' : '' }}</text>
+          </view>
+          <text class="picker-close" @click="closePicker">关闭</text>
+        </view>
+
+        <scroll-view class="picker-body" :style="{ height: pickerBodyHeight }" scroll-y>
+          <view v-if="picker.loading" class="picker-tip">正在查询车次…</view>
+          <view v-else-if="picker.error" class="picker-tip picker-tip--err">{{ picker.error }}</view>
+          <view v-else-if="!picker.items.length" class="picker-tip">当天没有查到直达车次</view>
+
+          <view
+            v-for="(t, i) in picker.items"
+            :key="t.train_no + '-' + t.depart_time + '-' + i"
+            class="train-card"
+            @click="chooseTrip(t)"
+          >
+            <TripTicket :trip="t" />
+          </view>
+        </scroll-view>
+      </view>
+    </view>
   </view>
 </template>
 
@@ -185,16 +263,15 @@
 // 不能从 'vue' 导入（Vue 无此导出，会导致本页模块加载失败、页面打不开）。
 import { ref, reactive, computed } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
-import { onLoad, onShow } from '@dcloudio/uni-app'
+import TripTicket from '@/components/TripTicket.vue'
+import { onLoad, onShow, onHide, onUnload } from '@dcloudio/uni-app'
 import StepIndicator from '@/components/StepIndicator.vue'
+import { createPlan, updatePlan, getPlan, getDailyPlans, getPlanTrains } from '@/api/plan.js'
 import {
-  createPlan,
-  updatePlan,
-  getPlan,
-  generateDailyPlans,
-  getDailyPlans,
-  saveDailyPlan
-} from '@/api/plan.js'
+  startGenerateAll,
+  getState as getTaskState,
+  bind as bindTask
+} from '@/utils/generation-task.js'
 
 const step = ref(0) // 0 = STEP1 计划信息, 1 = STEP2 每日计划总览
 const planId = ref(null)
@@ -203,6 +280,7 @@ const errors = reactive({ name: '', destination: '', dates: '', people: '' })
 
 const form = reactive({
   name: '',
+  origin: '',          // 出发地：查城际车次需要，可稍后补填
   destination: '',
   depart_date: '',
   return_date: '',
@@ -232,8 +310,105 @@ const dateRange = computed(() => {
 
 // ---------------- 每日计划（STEP 2 总览） ----------------
 const savedDays = ref([])
+// 生成进度来自模块级任务，不再由本页持有（切页不打断生成）
 const generating = ref(false)
 const genProgress = ref('')
+let unbindTask = null   // 任务订阅的注销函数
+
+// ---------------- 往返车次 ----------------
+// 选中的车次落库在 plans.outbound_trip / inbound_trip（后端存 JSON 文本）
+const outboundTrip = ref(null)
+const inboundTrip = ref(null)
+const picker = reactive({
+  visible: false,
+  leg: 'outbound',
+  loading: false,
+  error: '',
+  items: [],
+  from: '',
+  to: '',
+  date: ''
+})
+
+function tripOf(leg) {
+  return leg === 'outbound' ? outboundTrip.value : inboundTrip.value
+}
+
+function dateShort(value) {
+  return value ? String(value).slice(5) : ''
+}
+
+// 弹窗列表高度按条数自适应：2 条车次时用 58vh 会留一大片空白，
+// 但 scroll-view 又必须给确定高度才能滚（见下方 .picker-body 注释）。
+// 实测单张车次卡约 17vh（高度由 rpx 决定，换屏也会跟着变），故 8 + n*17，封顶 58vh。
+const pickerBodyHeight = computed(() => {
+  const n = picker.items.length
+  if (!n) return '26vh'          // 加载中 / 空态 / 错误
+  const vh = Math.min(58, Math.max(30, 8 + n * 17))
+  return vh + 'vh'
+})
+
+async function openTripPicker(leg) {
+  if (planId.value == null) {
+    uni.showToast({ title: '请先完成计划信息', icon: 'none' })
+    return
+  }
+  if (!form.origin.trim() || !form.destination.trim()) {
+    uni.showToast({ title: '请先填写出发地和目的地', icon: 'none' })
+    return
+  }
+  const date = leg === 'outbound' ? form.depart_date : form.return_date
+  if (!date) {
+    uni.showToast({ title: '请先选择往返日期', icon: 'none' })
+    return
+  }
+
+  picker.leg = leg
+  picker.visible = true
+  picker.loading = true
+  picker.error = ''
+  picker.items = []
+  picker.from = leg === 'outbound' ? form.origin.trim() : form.destination.trim()
+  picker.to = leg === 'outbound' ? form.destination.trim() : form.origin.trim()
+  picker.date = date
+
+  try {
+    const res = await getPlanTrains(planId.value, leg)
+    picker.items = res.items || []
+    if (res.from_station) picker.from = res.from_station
+    if (res.to_station) picker.to = res.to_station
+  } catch (err) {
+    picker.error = (err && err.message) || '车次查询失败'
+  } finally {
+    picker.loading = false
+  }
+}
+
+function closePicker() {
+  picker.visible = false
+}
+
+async function chooseTrip(t) {
+  const leg = picker.leg
+  const payload = leg === 'outbound' ? { outbound_trip: t } : { inbound_trip: t }
+  try {
+    const saved = await updatePlan(planId.value, payload)
+    // 用后端回读的对象，保证与库内一致
+    if (leg === 'outbound') outboundTrip.value = (saved && saved.outbound_trip) || t
+    else inboundTrip.value = (saved && saved.inbound_trip) || t
+    closePicker()
+    uni.showToast({ title: '已选择 ' + t.train_no, icon: 'success' })
+  } catch (err) {
+    uni.showToast({ title: (err && err.message) || '保存失败', icon: 'none' })
+  }
+}
+
+function applyTaskState(s) {
+  generating.value = s.status === 'running'
+  genProgress.value = s.status === 'running' ? (s.message || '') : ''
+  // 任务完成/失败时刷新已保存天数（页面若已销毁，onShow 回来也会再刷一次）
+  if (s.status === 'done' || s.status === 'failed') loadDays()
+}
 
 // 由往返日期展开出每天（第 1 天起），日期串用于调用 agent 接口
 const dayList = computed(() => {
@@ -286,7 +461,7 @@ function openDay(d) {
 
 // 一键为全部天数生成推荐：逐天调用 agent 接口并直接落库，
 // 之后仍可进入单日详情页增删景点（生成结果作为当天的初始路线）。
-async function generateAll() {
+function generateAll() {
   if (planId.value == null) {
     uni.showToast({ title: '请先完成计划信息', icon: 'none' })
     return
@@ -295,27 +470,13 @@ async function generateAll() {
     uni.showToast({ title: '请先填写往返日期', icon: 'none' })
     return
   }
-  generating.value = true
-  let ok = 0
-  try {
-    for (const d of dayList.value) {
-      genProgress.value = `正在生成 ${d.index} / ${dayList.value.length} 天`
-      const res = await generateDailyPlans(planId.value, { date: d.date })
-      await saveDailyPlan(planId.value, d.index, {
-        date: d.date,
-        weather: res.weather || '',
-        attractions: res.attractions || []
-      })
-      ok++
-    }
-    await loadDays()
-    uni.showToast({ title: `已生成 ${ok} 天计划`, icon: 'success' })
-  } catch (err) {
-    uni.showToast({ title: (err && err.message) || '生成失败', icon: 'none' })
-  } finally {
-    generating.value = false
-    genProgress.value = ''
+  // 启动模块级任务：任务在页面外继续跑，本页只订阅进度。
+  const s = startGenerateAll(planId.value, dayList.value.map(d => ({ index: d.index, date: d.date })))
+  if (s.error) {
+    uni.showToast({ title: s.error, icon: 'none' })
+    return
   }
+  applyTaskState(s)
 }
 
 onLoad((opts) => {
@@ -327,8 +488,25 @@ onLoad((opts) => {
 })
 
 onShow(() => {
-  // 从单日详情页返回时刷新总览（plan-new 仍在页面栈中，只会触发 onShow）
+  // 从单日详情页/其它页面返回：刷新总览 + 重新订阅生成任务进度。
+  // 关键：只注销旧订阅、重新绑定，绝不取消任务——任务在模块级继续跑。
+  if (unbindTask) { unbindTask(); unbindTask = null }
+  unbindTask = bindTask((s) => {
+    // 只接收本计划的任务状态，避免其它计划的残留状态串到本页
+    if (s.planId != null && planId.value != null && s.planId !== planId.value) return
+    applyTaskState(s)
+  })
   if (step.value === 1 && planId.value != null) loadDays()
+})
+
+onHide(() => {
+  // 切走页面：只注销 UI 订阅，不碰任务本身
+  if (unbindTask) { unbindTask(); unbindTask = null }
+})
+
+onUnload(() => {
+  // 页面销毁：同样只注销订阅。任务继续在后台完成并落库。
+  if (unbindTask) { unbindTask(); unbindTask = null }
 })
 
 // 草稿回填：GET /plans/{id} → 表单字段。
@@ -342,11 +520,15 @@ async function loadDraft(id) {
   try {
     const p = await getPlan(id)
     form.name = p.name || ''
+    form.origin = p.origin || ''
     form.destination = p.destination || ''
     form.depart_date = p.depart_date || ''
     form.return_date = p.return_date || ''
     form.people_count = p.people_count != null ? p.people_count : 2
     form.total_budget = p.total_budget ? String(p.total_budget) : ''
+    // 已选车次回填（后端 PlanOut 已把 JSON 文本反序列化成对象）
+    outboundTrip.value = p.outbound_trip || null
+    inboundTrip.value = p.inbound_trip || null
 
     if (form.depart_date && form.return_date && totalDays.value > 0) {
       step.value = 1
@@ -416,6 +598,7 @@ async function nextFromInfo() {
       // 失败不再静默吞掉：数据存不进去时，草稿回填出来就是空的，必须让用户看见原因
       await updatePlan(planId.value, {
         name: form.name.trim(),
+        origin: form.origin.trim(),
         destination: form.destination.trim(),
         depart_date: form.depart_date,
         return_date: form.return_date,
@@ -713,7 +896,7 @@ function onBack() {
   border-radius: $jp-radius;
   cursor: pointer;
 
-  &:hover {
+  &:active {
     border-color: $jp-deep;
   }
 }
@@ -773,7 +956,7 @@ function onBack() {
   gap: 8rpx;
   cursor: pointer;
 
-  &:hover {
+  &:active {
     opacity: 0.92;
   }
 }
@@ -787,4 +970,154 @@ function onBack() {
   font-weight: 700;
   color: $jp-fg;
 }
+
+/* ---------------- 往返交通卡片 ---------------- */
+.trip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 20rpx;
+  /* 与上方计划概览卡（.cover）拉开距离，否则两张卡贴在一起 */
+  margin-top: 32rpx;
+  margin-bottom: 8rpx;
+}
+.trip-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18rpx;
+  padding: 26rpx 30rpx 24rpx;
+  background: $jp-card;
+  border: 2rpx solid $jp-border;
+  border-radius: $jp-radius;
+  box-sizing: border-box;
+
+  &--picked {
+    border-color: $jp-primary;
+  }
+}
+.trip-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12rpx;
+}
+.trip-label {
+  font-size: 30rpx;
+  font-weight: 700;
+  color: $jp-fg;
+}
+.trip-date {
+  font-size: 24rpx;
+  color: $jp-muted-fg;
+}
+.trip-change {
+  margin-left: auto;
+  font-size: 24rpx;
+  color: $jp-deep;
+}
+.trip-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 96rpx;
+}
+.trip-empty-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10rpx;
+}
+.trip-route {
+  font-size: 26rpx;
+  color: $jp-muted-fg;
+}
+.trip-hint {
+  font-size: 24rpx;
+  color: $jp-deep;
+}
+.trip-icon {
+  width: 88rpx;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  opacity: 0.5;
+}
+
+/* ---------------- 车次选择弹窗 ---------------- */
+.picker-mask {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  background: rgba(28, 25, 23, 0.45);
+  z-index: 90;
+  display: flex;
+  align-items: flex-end;
+}
+.picker-sheet {
+  width: 100%;
+  /* 不固定总高：由 header + body 的固定高度决定。
+     若在这里写 height/max-height 再让 body 用 flex:1，
+     scroll-view 拿不到确定高度，滚轮/触摸都滚不动（实测）。 */
+  background: $jp-bg;
+  border-radius: $jp-radius $jp-radius 0 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.picker-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 28rpx 32rpx 20rpx;
+  border-bottom: 2rpx solid $jp-border;
+}
+.picker-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6rpx;
+}
+.picker-title {
+  font-size: 30rpx;
+  font-weight: 700;
+  color: $jp-fg;
+}
+.picker-sub {
+  font-size: 24rpx;
+  color: $jp-muted-fg;
+}
+.picker-close {
+  font-size: 26rpx;
+  color: $jp-muted-fg;
+  padding: 4rpx 0 4rpx 20rpx;
+}
+.picker-body {
+  /* 高度由模板上的 :style 动态给（pickerBodyHeight），
+     这里不能再写死 height，否则和内联样式打架。
+     scroll-view 必须有确定高度才能滚动：不要改成 flex:1 撑。 */
+  padding: 20rpx 24rpx 32rpx;
+  box-sizing: border-box;
+}
+.picker-tip {
+  padding: 60rpx 0;
+  text-align: center;
+  font-size: 26rpx;
+  color: $jp-muted-fg;
+
+  &--err {
+    color: $jp-danger;
+    padding: 40rpx 24rpx;
+    line-height: 1.6;
+  }
+}
+
+/* 弹窗里的车次列表项容器（票面内容由 TripTicket 组件负责） */
+.train-card {
+  background: $jp-card;
+  border: 2rpx solid $jp-border;
+  border-radius: $jp-radius-sm;
+  padding: 24rpx 24rpx 18rpx;
+  margin-bottom: 16rpx;
+}
+
 </style>

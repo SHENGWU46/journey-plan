@@ -7,8 +7,11 @@
     <view class="content">
       <!-- 头部：位于黄色部分，深色文字（原型 page-header） -->
       <view class="page-header">
-        <h1 class="head-title">旅行助手</h1>
-        <p class="head-desc">结合你的旅行计划给出针对性建议，也可以回答日常旅游问题。</p>
+        <view class="head-main">
+          <h1 class="head-title">旅行助手</h1>
+          <p class="head-desc">结合你的旅行计划给出针对性建议，也可以回答日常旅游问题。</p>
+        </view>
+        <text v-if="hasConversation" class="head-action" @click="handleClear">清空</text>
       </view>
 
       <!-- 白色内容卡片（原型 page-sheet） -->
@@ -41,7 +44,7 @@
             </view>
           </view>
 
-          <view v-if="thinking" class="msg msg--ai">
+          <view v-if="thinking || loadingHistory" class="msg msg--ai">
             <view class="msg-avatar">
               <AppIcon name="sparkles" color="#1C1917" size="14px" />
             </view>
@@ -80,28 +83,37 @@
 // 旅行助手（严格参照 docs/journey-plan-prototype.html §PAGE 3 旅行助手）。
 // AI 回答走 askAssistant（后端接口）；失败时明确提示，不静默降级成 mock，
 // 否则「后端故障」会伪装成「AI 已回答」，演示时无法分辨。
-import { ref, nextTick, onMounted } from 'vue'
+//
+// 对话历史存服务端（LangGraph checkpointer）：进页面从 GET /assistant/conversation 拉回，
+// 提问只发本轮这一句，历史由后端按 thread_id 自动带出。
+import { ref, computed, nextTick, onMounted } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
-import { askAssistant } from '@/api/assistant.js'
+import { askAssistant, getConversation, resetConversation } from '@/api/assistant.js'
 import AppTabBar from '@/components/AppTabBar.vue'
 
 const messages = ref([])
 const draft = ref('')
 const thinking = ref(false)
+const loadingHistory = ref(false)
 const scrollTop = ref(0)
 const chatRef = ref(null)
 
+// 有真实对话才显示「清空」：首屏只有问候语时不出现多余入口
+const hasConversation = computed(() => messages.value.some((m) => m.role === 'user'))
+
+function scrollToBottom() {
+  // 不用 chatRef.value.scrollHeight：App 端 ref 拿到的是组件实例而非 DOM，
+  // 没有 scrollHeight（undefined → NaN，滚动失效）。scroll-top 设为超大值
+  // 两端都会自动 clamp 到底部；先置 0 再置大值，保证连续追加时每次都触发滚动。
+  scrollTop.value = 0
+  nextTick(() => {
+    scrollTop.value = 999999
+  })
+}
+
 function append(role, text) {
   messages.value.push({ role, text })
-  nextTick(() => {
-    const el = chatRef.value
-    if (el) {
-      scrollTop.value = 0
-      nextTick(() => {
-        scrollTop.value = el.scrollHeight + 9999
-      })
-    }
-  })
+  scrollToBottom()
 }
 
 async function send() {
@@ -115,11 +127,8 @@ async function send() {
 async function reply(text) {
   thinking.value = true
   try {
-    // 取历史消息（不含本轮用户提问）作为上下文传给后端智能体
-    const history = messages.value
-      .slice(0, -1)
-      .map((m) => ({ role: m.role, text: m.text }))
-    const res = await askAssistant(text, history)
+    // 只传本轮提问：历史上下文由后端 checkpointer 维护，前端不再重放
+    const res = await askAssistant(text)
     if (res && res.reply) {
       append('ai', res.reply)
     } else if (USE_MOCK_FALLBACK) {
@@ -163,14 +172,70 @@ function mockReply(text) {
   return '收到。请告诉我更关注哪方面：交通接驳、景点预约、餐饮推荐，还是天气与备选方案？我可以帮你更新对应日期的计划。'
 }
 
-// 进入助手页的开场问候语
+// 进入助手页的开场问候语（仅在服务端没有历史时使用）
 function greet() {
   append('ai', '你好，我是你的旅行助手。我可以帮你推荐目的地、规划每日行程、查天气与预算，或对现有计划给出优化建议。想从哪里开始？')
 }
 
-onMounted(() => {
-  if (messages.value.length === 0) greet()
-})
+// 进页面先拉服务端历史：有历史就直接渲染，没有才显示问候语。
+// 拉取失败不阻塞对话——降级成问候语，原因留在控制台。
+async function loadHistory() {
+  loadingHistory.value = true
+  try {
+    const res = await getConversation()
+    const list = (res && res.messages) || []
+    if (list.length) {
+      messages.value = list
+      nextTick(() => scrollToBottom())
+    } else {
+      greet()
+    }
+  } catch (e) {
+    console.warn('[assistant] 拉取会话历史失败：', e)
+    greet()
+  } finally {
+    loadingHistory.value = false
+  }
+}
+
+// 清空对话：删掉服务端 checkpoint 快照与会话索引，界面回到问候语。
+// 用回调包一层而不是直接 await uni.showModal —— 部分平台未 Promise 化，直接 await 拿不到结果。
+function confirmDialog(options) {
+  return new Promise((resolve) => {
+    uni.showModal({
+      ...options,
+      success: (res) => resolve(Boolean(res.confirm)),
+      fail: () => resolve(false),
+    })
+  })
+}
+
+async function handleClear() {
+  if (thinking.value || loadingHistory.value) return
+
+  const ok = await confirmDialog({
+    title: '清空对话',
+    content: '将删除全部对话记录，且不可恢复。',
+    confirmText: '清空',
+    confirmColor: '#DC2626',
+    cancelText: '取消',
+  })
+  if (!ok) return
+
+  try {
+    // 后端删快照 + 删索引，下次进入自动分配新 thread_id
+    await resetConversation()
+    messages.value = []
+    greet()
+    uni.showToast({ title: '已清空', icon: 'none' })
+  } catch (e) {
+    // 失败时不动界面：服务端没删成功却把界面清了，重进页面历史又冒出来，比直接报错更让人困惑
+    console.warn('[assistant] 清空会话失败：', e)
+    uni.showToast({ title: '清空失败，请稍后重试', icon: 'none' })
+  }
+}
+
+onMounted(loadHistory)
 </script>
 
 <style lang="scss" scoped>
@@ -207,6 +272,28 @@ onMounted(() => {
   /* 让出手机状态栏高度（navigationStyle= custom；H5 端该变量为 0，不影响原样式） */
   padding: calc(56rpx + var(--status-bar-height)) 48rpx 24rpx;
   color: #1C1917;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24rpx;
+}
+.head-main {
+  flex: 1;
+  min-width: 0;
+}
+/* 右上角「清空」：小字低对比，不抢标题视觉；padding 撑出可点热区 */
+.head-action {
+  flex-shrink: 0;
+  font-size: 26rpx;
+  line-height: 1;
+  color: rgba(28, 25, 23, 0.45);
+  padding: 12rpx 8rpx;
+  margin-top: 10rpx;
+  cursor: pointer;
+
+  &:active {
+    opacity: 0.55;
+  }
 }
 .head-title {
   font-family: $jp-font-heading;

@@ -16,7 +16,7 @@ from app.schemas.daily_plan import (
     DayPlanOut,
     DayPlanUpsertIn,
 )
-from app.schemas.plan import PlanIn, PlanListOut, PlanOut, PlanPatch
+from app.schemas.plan import PlanIn, PlanListOut, PlanOut, PlanPatch, TrainQueryOut, TripOut
 from app.schemas.user import (
     LoginIn,
     LoginOut,
@@ -39,6 +39,8 @@ __all__ = [
     "PlanListOut",
     "PlanOut",
     "PlanPatch",
+    "TrainQueryOut",
+    "TripOut",
     "RefreshIn",
     "RefreshOut",
     "RegisterIn",

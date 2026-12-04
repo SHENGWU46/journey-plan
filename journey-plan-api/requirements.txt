@@ -16,6 +16,9 @@ cryptography>=42
 # AI 子系统（agents/）所需
 langchain>=1.3,<2
 langgraph>=1.2,<2
+# LangGraph 官方 SQLite checkpointer：旅行助手的会话状态持久化。
+# 官方只提供 sqlite / postgres 两种实现，MySQL 无官方支持，故选 SQLite。
+langgraph-checkpoint-sqlite>=2.0,<4
 langchain-core
 langchain-community
 langchain-chroma
@@ -23,5 +26,20 @@ langchain-text-splitters
 dashscope>=1.25,<2
 pyyaml
 requests
+
+# MCP 客户端（景点信息查询：高德地图 MCP）
+# 锁 <2：mcp 2.x 移除了 mcp.shared.context.RequestContext，会让 langchain-mcp-adapters 等适配层导入失败。
+# 本项目只用官方 SDK 的 streamable_http 客户端（agents/mcp/client.py），1.x 已实测可用。
+mcp>=1.20,<2
+
+# ⚠️ 车次查询依赖（**故意不写进本文件，必须单独安装**）
+#
+# `mcp-server-12306` 元数据声明 `mcp>=2.0.0,<3`，与本项目锁定的 `mcp<2` 硬冲突；
+# 写进本文件会让整个依赖解析直接失败（实测 uv: "No solution found"）。
+# 但它的 service 层实际兼容 mcp 1.x（本项目直调 service 层、不经 MCP 协议），故单独装：
+#
+#   pip install --no-deps "mcp-server-12306>=0.5,<0.6"
+#
+# 未安装时车次功能返回"车次查询失败，请稍后再试"，不影响其它功能（见 agents/mcp/train.py）。
 
 # 精确版本（与实际运行环境一致）见 requirements.lock.txt

@@ -40,14 +40,6 @@
             <text class="menu-hint">{{ prefsHint }}</text>
             <view class="chevron"><AppIcon name="chevron-right" color="#94A3B8" size="16px" /></view>
           </view>
-          <view class="menu-item" @click="onMenu('通知提醒')">
-            <view class="menu-icon" style="background: rgba(132,204,22,0.14)">
-              <AppIcon name="bell" color="#4D7C0F" size="20px" />
-            </view>
-            <text class="menu-label">通知提醒</text>
-            <text class="menu-hint">开启</text>
-            <view class="chevron"><AppIcon name="chevron-right" color="#94A3B8" size="16px" /></view>
-          </view>
         </view>
 
         <!-- 菜单组 2 -->
@@ -148,7 +140,7 @@
 
 <script setup>
 // 个人中心（原型 §我的/个人中心）：头像/昵称 + 统计卡 + 菜单列表 + 退出登录。
-// 除「通知提醒」外，其余菜单功能均已实现（偏好本地持久化；修改密码走 API；切换账号/帮助/关于为交互流程）。
+// 菜单功能均已实现（偏好本地持久化；修改密码走 API；切换账号/帮助/关于为交互流程）。
 import { ref, computed } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { onShow } from '@dcloudio/uni-app'
@@ -194,10 +186,6 @@ function openDialog(t) { dialog.value = t }
 function closeDialog() { dialog.value = null }
 
 function onMenu(name) {
-  if (name === '通知提醒') {
-    uni.showToast({ title: '通知提醒（待实现）', icon: 'none' })
-    return
-  }
   if (name === '旅行偏好') return openDialog('prefs')
   if (name === '修改密码') return openDialog('pwd')
   if (name === '切换账号') return switchAccount()

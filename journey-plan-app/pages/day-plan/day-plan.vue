@@ -203,12 +203,12 @@
 // 入参：planId / day(第几天) / date，来自总览页跳转
 import { ref, computed, reactive } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
-import { onLoad } from '@dcloudio/uni-app'
+import { onLoad, onShow, onHide, onUnload } from '@dcloudio/uni-app'
+import { getDailyPlans, saveDailyPlan } from '@/api/plan.js'
 import {
-  generateDailyPlans,
-  getDailyPlans,
-  saveDailyPlan
-} from '@/api/plan.js'
+  startGenerateDay,
+  bindDay
+} from '@/utils/generation-task.js'
 
 const planId = ref(null)
 const dayIndex = ref(1)
@@ -289,27 +289,45 @@ function fmtDur(v) {
   return Number.isInteger(n) ? `${n} 小时` : `${n.toFixed(1)} 小时`
 }
 
-async function generate() {
+function generate() {
   if (planId.value == null) return
+
+  // 启动模块级单日任务：入参全部用启动时的快照（页面销毁后不依赖任何 ref）。
+  // 生成完成由任务管理器自动落库（候选池合并 + 路线不变），切页不打断。
+  const r = startGenerateDay({
+    planId: planId.value,
+    dayIndex: dayIndex.value,
+    date: date.value,
+    tourTime: tourTime.value || '',
+    dailyBudget: dailyBudget.value ? Number(dailyBudget.value) : null,
+    existingCards: allCards.value.map(x => ({ ...x })),  // 快照，避免后续页面改动影响任务
+    selected: selected.value.map(x => ({ ...x })),        // 路线快照：生成期间用户改的路线不会被覆盖
+    weather: weather.value
+  })
+  if (r.error) {
+    uni.showToast({ title: r.error, icon: 'none' })
+    return
+  }
   generating.value = true
-  try {
-    const res = await generateDailyPlans(planId.value, {
-      date: date.value,
-      tour_time: tourTime.value || undefined,
-      daily_budget: dailyBudget.value ? Number(dailyBudget.value) : undefined,
-      // 换一批：把当前已展示的所有卡片名传给后端，后端会排除它们并检索不同候选
-      existing_attractions: allCards.value.map(x => x.name)
-    })
-    // AI 重新生成的卡片「追加」到已有卡片之后（按 name 去重，避免与已推荐/已加入的重复）
-    const incoming = res.attractions || []
-    const existingNames = new Set(allCards.value.map(x => x.name))
-    const appended = incoming.filter(a => !existingNames.has(a.name))
-    recommendations.value = [...recommendations.value, ...appended]
-    if (!weather.value && res.weather) weather.value = res.weather
-  } catch (err) {
-    uni.showToast({ title: (err && err.message) || '推荐失败', icon: 'none' })
-  } finally {
-    generating.value = false
+}
+
+// 任务状态回调：只管 UI 状态；卡片一律从库里读（任务已自动落库），避免两套数据源打架
+let unbindTask = null
+let lastTaskStatus = ''   // 记录上次任务状态，只在 running→done 跳变时刷新一次
+function applyTaskState(s) {
+  generating.value = s.status === 'running'
+
+  // 任务刚完成：从库里重新拉一次（此时 candidate_cards 已含新增卡片）。
+  // 用状态跳变判断，避免 bind 立即推状态时重复刷新。
+  if (s.status === 'done' && lastTaskStatus !== 'done') {
+    if (planId.value != null) loadSaved()
+    // 只在页面确实可见时提示（切页期间完成的不弹，回来靠库里数据体现）
+    if (s.message) uni.showToast({ title: s.message, icon: 'success' })
+  }
+  lastTaskStatus = s.status
+
+  if (s.status === 'failed' && s.error) {
+    uni.showToast({ title: s.error, icon: 'none' })
   }
 }
 
@@ -393,7 +411,25 @@ onLoad((opts) => {
   planId.value = Number(opts.planId)
   dayIndex.value = Number(opts.day) || 1
   date.value = opts.date || ''
-  loadSaved()
+  // 数据加载统一放到 onShow（首次进入也会触发），避免与 onShow 重复拉取
+})
+
+onShow(() => {
+  // 回到页面：订阅「本天」的生成任务（只反映这一天，不受其它天影响），并刷新已保存数据
+  if (unbindTask) { unbindTask(); unbindTask = null }
+  if (planId.value != null) {
+    unbindTask = bindDay(planId.value, dayIndex.value, (s) => applyTaskState(s))
+    loadSaved()
+  }
+})
+
+onHide(() => {
+  // 切走页面只注销 UI 订阅，不取消任务（任务继续生成并自动落库）
+  if (unbindTask) { unbindTask(); unbindTask = null }
+})
+
+onUnload(() => {
+  if (unbindTask) { unbindTask(); unbindTask = null }
 })
 </script>
 
